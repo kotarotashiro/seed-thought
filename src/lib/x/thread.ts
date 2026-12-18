@@ -1,7 +1,8 @@
 import { prisma } from "@/lib/db/prisma";
 import { decryptToken, encryptToken } from "./tokenStore";
 import { refreshAccessToken } from "./oauth";
-import { fetchConversationTweets, fetchTweetById } from "./client";
+import { fetchConversationTweets, fetchTweetById, type XTweetWithAuthor } from "./client";
+import { fetchThreadViaFxTwitter, fetchTweetViaFxTwitter } from "./fxtwitter";
 import { getAiProvider } from "@/lib/ai/provider";
 import { needsJapaneseTranslation } from "@/lib/text/language";
 
@@ -38,18 +39,18 @@ async function nextThreadOrder(postId: string): Promise<number> {
 }
 
 /**
- * ツリーを手動で追記する。X API が "続きの投稿は見つかりませんでした" 等で失敗したときの逃げ道。
- * - input.url が指定されていれば X API でその tweet を取得して追記
+ * ツリーを手動で追記する。自動ツリー取得が失敗したときの逃げ道。
+ * - input.url が指定されていれば FxEmbed(無料) → X API v2 の順で取得して追記
  * - 取得できない / text のみのときは手動入力としてそのまま保存
  */
 export async function addManualThreadPost(
   postId: string,
   input: ManualThreadInput
-): Promise<{ insertedCount: number; source: "x_api" | "manual_text" }> {
+): Promise<{ insertedCount: number; source: "x_api" | "fxtwitter" | "manual_text" }> {
   const post = await prisma.post.findUnique({ where: { id: postId } });
   if (!post) throw new Error("投稿が見つかりません");
 
-  // 1) URL/ID指定 → X API で取得を試みる
+  // 1) URL/ID指定 → FxEmbed(無料) → X API v2 の順で取得を試みる
   if (input.url) {
     const tweetId = extractTweetIdFromUrl(input.url);
     if (!tweetId) {
@@ -58,65 +59,73 @@ export async function addManualThreadPost(
         throw new Error("有効な X 投稿のURLまたは tweet ID を指定してください");
       }
     } else {
-      const xAccount = await prisma.xAccount.findFirst();
-      if (xAccount) {
-        try {
-          const accessToken = await getFreshAccessToken(xAccount);
-          const tweet = await fetchTweetById(tweetId, accessToken);
-          if (tweet) {
-            const order = await nextThreadOrder(postId);
-            let translatedText: string | null = input.translatedText;
-            if (!translatedText && needsJapaneseTranslation(tweet.text)) {
-              try {
-                translatedText = await getAiProvider().translateText({ text: tweet.text });
-              } catch (error) {
-                console.error("Manual thread translation failed:", error);
-              }
-            }
-            await prisma.threadPost.upsert({
-              where: {
-                postId_sourcePostId: {
-                  postId,
-                  sourcePostId: tweet.id,
-                },
-              },
-              create: {
-                postId,
-                sourcePostId: tweet.id,
-                sourceUrl: tweet.sourceUrl,
-                authorName: tweet.authorName,
-                authorUsername: tweet.authorUsername,
-                authorAvatarUrl: tweet.authorAvatarUrl,
-                text: tweet.text,
-                translatedText,
-                mediaJson: tweet.media.length > 0 ? JSON.stringify(tweet.media) : null,
-                postedAt: tweet.createdAt ? new Date(tweet.createdAt) : null,
-                threadOrder: order,
-                rawJson: JSON.stringify(tweet),
-              },
-              update: {
-                sourceUrl: tweet.sourceUrl,
-                authorName: tweet.authorName,
-                authorUsername: tweet.authorUsername,
-                authorAvatarUrl: tweet.authorAvatarUrl,
-                text: tweet.text,
-                translatedText,
-                mediaJson: tweet.media.length > 0 ? JSON.stringify(tweet.media) : null,
-                postedAt: tweet.createdAt ? new Date(tweet.createdAt) : null,
-                rawJson: JSON.stringify(tweet),
-              },
-            });
-            return { insertedCount: 1, source: "x_api" };
+      let tweet: XTweetWithAuthor | null = null;
+      let resolvedSource: "fxtwitter" | "x_api" = "fxtwitter";
+
+      tweet = await fetchTweetViaFxTwitter(tweetId);
+      if (!tweet) {
+        const xAccount = await prisma.xAccount.findFirst();
+        if (xAccount) {
+          try {
+            const accessToken = await getFreshAccessToken(xAccount);
+            tweet = await fetchTweetById(tweetId, accessToken);
+            if (tweet) resolvedSource = "x_api";
+          } catch (error) {
+            console.warn("[thread] X API fetch failed, falling back to manual text:", error);
           }
-        } catch (error) {
-          console.warn("[thread] X API fetch failed, falling back to manual text:", error);
-          // X API失敗 → text fallback
         }
       }
-      // X API も使えず、textも無い → エラー
+
+      if (tweet) {
+        const order = await nextThreadOrder(postId);
+        let translatedText: string | null = input.translatedText;
+        if (!translatedText && needsJapaneseTranslation(tweet.text)) {
+          try {
+            translatedText = await getAiProvider().translateText({ text: tweet.text });
+          } catch (error) {
+            console.error("Manual thread translation failed:", error);
+          }
+        }
+        await prisma.threadPost.upsert({
+          where: {
+            postId_sourcePostId: {
+              postId,
+              sourcePostId: tweet.id,
+            },
+          },
+          create: {
+            postId,
+            sourcePostId: tweet.id,
+            sourceUrl: tweet.sourceUrl,
+            authorName: tweet.authorName,
+            authorUsername: tweet.authorUsername,
+            authorAvatarUrl: tweet.authorAvatarUrl,
+            text: tweet.text,
+            translatedText,
+            mediaJson: tweet.media.length > 0 ? JSON.stringify(tweet.media) : null,
+            postedAt: tweet.createdAt ? new Date(tweet.createdAt) : null,
+            threadOrder: order,
+            rawJson: JSON.stringify(tweet),
+          },
+          update: {
+            sourceUrl: tweet.sourceUrl,
+            authorName: tweet.authorName,
+            authorUsername: tweet.authorUsername,
+            authorAvatarUrl: tweet.authorAvatarUrl,
+            text: tweet.text,
+            translatedText,
+            mediaJson: tweet.media.length > 0 ? JSON.stringify(tweet.media) : null,
+            postedAt: tweet.createdAt ? new Date(tweet.createdAt) : null,
+            rawJson: JSON.stringify(tweet),
+          },
+        });
+        return { insertedCount: 1, source: resolvedSource };
+      }
+
+      // FxEmbed も X API も使えず、textも無い → エラー
       if (!input.text) {
         throw new Error(
-          "X APIで該当投稿を取得できませんでした。Xアカウントを再接続するか、本文を直接入力してください。"
+          "該当投稿を取得できませんでした。非公開投稿の可能性があるため、本文を直接入力してください。"
         );
       }
     }
@@ -186,21 +195,33 @@ export async function fetchAndSaveThread(
     };
   }
 
-  const xAccount = await prisma.xAccount.findFirst();
-  if (!xAccount) {
-    throw new Error("Xアカウントが接続されていません。設定画面からXアカウントを接続してください。");
+  // 1) まず無料の FxEmbed API を試す（7日より古い投稿も取得でき、X API の Read 課金を消費しない）
+  const fxTweets = await fetchThreadViaFxTwitter(post.sourcePostId);
+  let tweets: XTweetWithAuthor[];
+
+  if (fxTweets) {
+    const expectedAuthor = post.authorUsername.toLowerCase();
+    tweets = fxTweets.filter(
+      (tweet) => tweet.authorUsername?.toLowerCase() === expectedAuthor
+    );
+  } else {
+    // 2) FxEmbed が使えない場合のみ、従来の X API v2 へフォールバック
+    const xAccount = await prisma.xAccount.findFirst();
+    if (!xAccount) {
+      throw new Error("Xアカウントが接続されていません。設定画面からXアカウントを接続してください。");
+    }
+
+    const accessToken = await getFreshAccessToken(xAccount);
+    const rootTweet = await fetchTweetById(post.sourcePostId, accessToken);
+    const conversationId = rootTweet?.conversationId || post.sourcePostId;
+
+    tweets = await fetchConversationTweets(
+      conversationId,
+      post.authorUsername,
+      accessToken,
+      50
+    );
   }
-
-  const accessToken = await getFreshAccessToken(xAccount);
-  const rootTweet = await fetchTweetById(post.sourcePostId, accessToken);
-  const conversationId = rootTweet?.conversationId || post.sourcePostId;
-
-  const tweets = await fetchConversationTweets(
-    conversationId,
-    post.authorUsername,
-    accessToken,
-    50
-  );
 
   const childTweets = tweets
     .filter((tweet) => tweet.id !== post.sourcePostId)

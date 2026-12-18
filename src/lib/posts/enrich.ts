@@ -2,6 +2,7 @@ import { prisma } from "@/lib/db/prisma";
 import { fetchArticlePreview } from "@/lib/fetchArticle";
 import { parseArticleContent } from "./articleContent";
 import { X_ARTICLE_RE } from "@/lib/x/article";
+import { fetchXArticleViaFxTwitter } from "@/lib/x/fxtwitter";
 
 const URL_ONLY_RE = /^https?:\/\/\S+$/;
 
@@ -73,7 +74,43 @@ async function enrichOne(postId: string): Promise<void> {
   }
 }
 
-// Process a batch of pending/failed posts. Called from cron or after().
+/**
+ * Attempt to automatically fetch an X Article body via FxEmbed v1 API.
+ * Keeps status as "x_article_pending" on failure (and bumps updatedAt so failed items rotate
+ * to the back of the queue instead of blocking older pending articles).
+ */
+async function enrichXArticle(post: {
+  id: string;
+  sourcePostId: string | null;
+  authorUsername: string | null;
+}): Promise<boolean> {
+  if (!post.sourcePostId) return false;
+  try {
+    const article = await fetchXArticleViaFxTwitter(post.sourcePostId, post.authorUsername);
+    const body = article?.body?.trim();
+    if (!body || body.length < 30) {
+      await prisma.post.update({
+        where: { id: post.id },
+        data: { updatedAt: new Date() },
+      });
+      return false;
+    }
+
+    const title = article?.title?.trim();
+    const newText = title ? `${title}\n\n${body}` : body;
+
+    await prisma.post.update({
+      where: { id: post.id },
+      data: { text: newText, enrichmentStatus: "done" },
+    });
+    return true;
+  } catch (error) {
+    console.warn("[enrich] X Article auto-fetch failed:", error);
+    return false;
+  }
+}
+
+// Process a batch of pending/failed posts (and x_article_pending via FxEmbed). Called from cron or after().
 export async function enrichPendingPosts(limit = 10): Promise<{ processedCount: number }> {
   const posts = await prisma.post.findMany({
     where: { enrichmentStatus: { in: ["pending", "failed"] } },
@@ -86,7 +123,21 @@ export async function enrichPendingPosts(limit = 10): Promise<{ processedCount: 
   for (const post of toProcess) {
     await enrichOne(post.id);
   }
-  return { processedCount: toProcess.length };
+
+  let articleResolvedCount = 0;
+  const pendingArticles = await prisma.post.findMany({
+    where: { enrichmentStatus: "x_article_pending", sourcePostId: { not: null } },
+    select: { id: true, sourcePostId: true, authorUsername: true },
+    orderBy: { updatedAt: "asc" },
+    take: limit,
+  });
+  for (const post of pendingArticles) {
+    if (await enrichXArticle(post)) {
+      articleResolvedCount++;
+    }
+  }
+
+  return { processedCount: toProcess.length + articleResolvedCount };
 }
 
 // Mark a newly-created post for enrichment if it has a fetchable URL.
